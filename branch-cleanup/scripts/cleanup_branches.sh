@@ -2,77 +2,120 @@
 # Cleanup merged branches (local + remote) for a git repo.
 # Usage: cleanup_branches.sh <repo-path> [--dry-run]
 #
-# Steps:
-# 1. git fetch --prune
-# 2. Delete local branches whose remote tracking branch is gone
-# 3. For remaining local branches with active remotes, check if PR was merged via gh
-# 4. Delete those local + remote branches
+# A branch is deleted only when its work is provably merged. A missing remote
+# proves nothing: the branch may never have been pushed.
 
 set -euo pipefail
 
 REPO="$1"
 DRY_RUN="${2:-}"
-MAIN_BRANCH="main"
+PROTECTED="^(main|master|develop|staging|production)$"
 
-cd "$REPO"
-REPO_NAME=$(basename "$REPO")
-
-echo "=== $REPO_NAME ==="
-
-# Fetch and prune stale remote refs
-git fetch --prune --quiet
-
-# Determine protected branches
-PROTECTED="main|master|develop|staging|production"
-
-# Collect all local branches except current and protected
-BRANCHES=()
-while IFS= read -r b; do
-  b=$(echo "$b" | xargs)  # trim whitespace
-  [[ -z "$b" ]] && continue
-  BRANCHES+=("$b")
-done < <(git branch | grep -vE "^\*" | grep -vE "^[[:space:]]*(${PROTECTED})$")
-
-if [[ ${#BRANCHES[@]} -eq 0 ]]; then
-  echo "  No branches to clean up."
-  exit 0
+if [[ -n "$DRY_RUN" && "$DRY_RUN" != "--dry-run" ]]; then
+  echo "Unknown option: $DRY_RUN" >&2
+  exit 2
 fi
 
-DELETED_LOCAL=()
-DELETED_REMOTE=()
-KEPT=()
+cd "$REPO"
+echo "=== $(basename "$PWD") ==="
 
-for branch in "${BRANCHES[@]}"; do
-  HAS_REMOTE=false
-  if git branch -r | grep -q "origin/${branch}$"; then
-    HAS_REMOTE=true
+git fetch --prune --quiet
+
+BASE=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD || echo origin/main)
+git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || { echo "  No base branch $BASE" >&2; exit 1; }
+
+# Is $1 part of the head of some merged PR named $2?
+in_merged_pr() {
+  local sha=$1 number oid
+  while read -r number oid; do
+    [[ -n "$oid" ]] || continue
+    # The PR head may hold commits pushed from elsewhere that were never fetched
+    git cat-file -e "$oid^{commit}" 2>/dev/null || git fetch --quiet origin "pull/$number/head" 2>/dev/null || true
+    if git merge-base --is-ancestor "$sha" "$oid" 2>/dev/null; then
+      PR=$number
+      return 0
+    fi
+  done <<< "$(gh pr list --state merged --head "$2" --limit 20 --json number,headRefOid --jq '.[] | "\(.number) \(.headRefOid)"')"
+  return 1
+}
+
+# Is every commit of $1 already in the base branch, as itself or as an equal patch?
+in_base() {
+  # git cherry skips merge commits, which can carry changes of their own
+  [[ -z "$(git rev-list --merges "$BASE..$1")" ]] || return 1
+  ! git cherry "$BASE" "$1" | grep -q '^+'
+}
+
+DELETED_LOCAL=0
+DELETED_REMOTE=0
+KEPT=0
+
+keep() {
+  echo "  Keeping '$1' ($2)"
+  KEPT=$((KEPT + 1))
+}
+
+while IFS='|' read -r branch worktree; do
+  [[ "$branch" =~ $PROTECTED || "$branch" == "${BASE#origin/}" ]] && continue
+
+  if [[ -n "$worktree" ]]; then
+    keep "$branch" "checked out in $worktree"
+    continue
   fi
 
-  if [[ "$HAS_REMOTE" == "false" ]]; then
-    # Remote is gone — branch was likely merged via squash/rebase
-    echo "  Deleting local '$branch' (remote gone)"
-    if [[ "$DRY_RUN" != "--dry-run" ]]; then
-      git branch -D "$branch" 2>/dev/null || true
-    fi
-    DELETED_LOCAL+=("$branch")
+  if ! open=$(gh pr list --state open --head "$branch" --json number --jq 'length'); then
+    keep "$branch" "could not query GitHub"
+    continue
+  fi
+  if [[ "$open" != "0" ]]; then
+    keep "$branch" "open PR"
+    continue
+  fi
+
+  tip=$(git rev-parse "refs/heads/$branch")
+  remote_tip=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch" || true)
+
+  PR=""
+  if in_merged_pr "$tip" "$branch"; then
+    reason="merged in PR #$PR"
+  elif in_base "refs/heads/$branch"; then
+    reason="all commits in $BASE"
   else
-    # Remote exists — check if PR was merged
-    MERGED=$(gh pr list --state merged --head "$branch" --json number --jq 'length' 2>/dev/null || echo "0")
-    if [[ "$MERGED" -gt 0 ]]; then
-      echo "  Deleting '$branch' (PR merged, local + remote)"
-      if [[ "$DRY_RUN" != "--dry-run" ]]; then
-        git branch -D "$branch" 2>/dev/null || true
-        git push origin --delete "$branch" 2>/dev/null || true
-      fi
-      DELETED_LOCAL+=("$branch")
-      DELETED_REMOTE+=("$branch")
-    else
-      echo "  Keeping '$branch' (active, no merged PR)"
-      KEPT+=("$branch")
-    fi
+    keep "$branch" "has commits not known to be merged"
+    continue
   fi
-done
+
+  # The remote goes only with a merged PR that covers what is on it
+  delete_remote=false
+  if [[ -n "$remote_tip" ]]; then
+    if ! in_merged_pr "$remote_tip" "$branch"; then
+      keep "$branch" "remote branch is not covered by a merged PR"
+      continue
+    fi
+    delete_remote=true
+  fi
+
+  where="local"
+  $delete_remote && where="local + remote"
+  echo "  Deleting '$branch' $where, was ${tip:0:8} ($reason)"
+
+  if [[ -z "$DRY_RUN" ]]; then
+    if $delete_remote; then
+      # The lease refuses the delete if someone pushed since the check
+      if ! git push --quiet --force-with-lease="$branch:$remote_tip" origin ":$branch"; then
+        keep "$branch" "remote delete failed"
+        continue
+      fi
+    fi
+    git branch --quiet -D "$branch"
+  fi
+
+  DELETED_LOCAL=$((DELETED_LOCAL + 1))
+  if $delete_remote; then DELETED_REMOTE=$((DELETED_REMOTE + 1)); fi
+done < <(git for-each-ref --format='%(refname:short)|%(worktreepath)' refs/heads)
 
 echo ""
-echo "  Deleted: ${#DELETED_LOCAL[@]} local, ${#DELETED_REMOTE[@]} remote"
-echo "  Kept: ${#KEPT[@]}"
+verb="Deleted"
+[[ -n "$DRY_RUN" ]] && verb="Would delete"
+echo "  $verb: $DELETED_LOCAL local, $DELETED_REMOTE remote"
+echo "  Kept: $KEPT"

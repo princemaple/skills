@@ -18,14 +18,16 @@ Clean up merged local and remote branches across multiple git repositories.
 
 ## What the script does
 
-For each repo:
-1. `git fetch --prune` to sync remote state
-2. Delete local branches whose remote tracking branch is gone (merged via squash/rebase on GitHub)
-3. For remaining local branches with active remotes, check `gh pr list --state merged --head <branch>` to see if the PR was merged
-4. Delete both local and remote for PR-merged branches
-5. Keep branches with no merged PR (still active)
+For each repo it runs `git fetch --prune`, then looks at every local branch. A branch is deleted only if its work is provably merged:
 
-Protected branches (never deleted): `main`, `master`, `develop`, `staging`, `production`.
+- its tip is part of the head of a merged PR of that name, or
+- every one of its commits is already in the default branch (and it has no merge commits of its own).
+
+The remote branch is deleted too, but only when a merged PR covers what is on it.
+
+Kept, with the reason printed: branches checked out anywhere (including worktrees), branches with an open PR, and anything not provably merged. A missing remote is not evidence of a merge. Do not force-delete a kept branch unless the user asks for that branch.
+
+Remote-only branches are not touched. Protected branches (never deleted): `main`, `master`, `develop`, `staging`, `production`.
 
 ## Dry run
 
