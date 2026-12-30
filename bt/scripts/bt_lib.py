@@ -2,11 +2,42 @@
 
 Run     - one test run: marker, screenshots, steps, seeded-data manifest, cleanup script, HTML report.
 creds() - reads BT_LOGIN="sid:password" from the environment (never from files).
+new_secret() - random password or PIN for a test user this run creates.
 capture_token / open_with_token - SSO redirect token replay for local origins.
 """
-import base64, datetime, html, json, os, pathlib, re, stat
+import base64, datetime, html, json, os, pathlib, re, secrets, stat, subprocess
 
-ROOT = pathlib.Path(os.environ.get('BT_HOME', pathlib.Path.home() / '.claude' / 'bt'))
+LEGACY_ROOT = pathlib.Path.home() / '.claude' / 'bt'
+
+
+def runs_dir(project):
+    """Where new runs go: BT_HOME/<project> if set, else .dev/bt in the repo of the current directory.
+
+    Falls back to ~/.claude/bt/<project> outside a repo, or if the repo does not git-ignore .dev,
+    because reports hold on-screen names and data that must not get committed.
+    """
+    if os.environ.get('BT_HOME'):
+        return pathlib.Path(os.environ['BT_HOME']).resolve() / project
+
+    def git(*args, cwd=None):
+        return subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True)
+
+    # The main checkout, not the worktree: runs must outlive a deleted worktree.
+    common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
+    if common.returncode == 0:
+        repo = pathlib.Path(common.stdout.strip()).parent
+        if git('check-ignore', '-q', '.dev/bt/x', cwd=repo).returncode == 0:
+            return repo / '.dev' / 'bt'
+        print(f'.dev is not git-ignored in {repo}; saving the run under {LEGACY_ROOT} instead')
+    return LEGACY_ROOT / project
+
+
+def find_run(project, run_id):
+    """Directory of an existing run, in the current location or the old ~/.claude/bt one."""
+    for base in (runs_dir(project), LEGACY_ROOT / project):
+        if (base / run_id / 'manifest.json').exists():
+            return base / run_id
+    raise SystemExit(f'No run {run_id} for {project}; run this from inside the project')
 
 
 def creds():
@@ -15,6 +46,13 @@ def creds():
     if not sid or not pw:
         raise SystemExit('Set BT_LOGIN="sid:password" in the environment')
     return sid, pw
+
+
+def new_secret(digits=None):
+    """Random password, or a numeric PIN of `digits` digits. Keep it in memory: never print or save it."""
+    if digits:
+        return ''.join(secrets.choice('0123456789') for _ in range(digits))
+    return secrets.token_urlsafe(18)
 
 
 def capture_token(browser, start_url, sso_host=None, sid_sel='input[name=sid]',
@@ -51,7 +89,7 @@ class Run:
         self.project, self.title = project, title
         self.id = 'bt-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
         self.marker = f'[{self.id}]'  # put this in a visible text field of every seeded row
-        self.dir = ROOT / project / self.id
+        self.dir = runs_dir(project) / self.id
         (self.dir / 'shots').mkdir(parents=True, exist_ok=True)
         self.steps, self.seeded, self.notes, self.status = [], [], [], 'left-in-place'
         self.cleanup_cmd = None
@@ -59,10 +97,11 @@ class Run:
     @classmethod
     def resume(cls, project, run_id):
         """Reopen a run created by an earlier process (seed in one script, drive the browser in another)."""
-        data = json.loads((ROOT / project / run_id / 'manifest.json').read_text())
+        run_dir = find_run(project, run_id)
+        data = json.loads((run_dir / 'manifest.json').read_text())
         run = cls.__new__(cls)
         run.project, run.title, run.id, run.marker = project, data['title'], run_id, data['marker']
-        run.dir = ROOT / project / run_id
+        run.dir = run_dir
         run.steps, run.seeded, run.notes = data['steps'], data['seeded'], data['notes']
         run.status, run.cleanup_cmd = data['status'], data['cleanup']
         return run
