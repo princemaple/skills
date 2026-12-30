@@ -1,6 +1,6 @@
 ---
 name: disk-cleanup
-description: Surveys disk usage on the local machine, identifies what's safe to remove (old CLI tool versions, unused nvm/asdf versions, package manager caches, idle node_modules, Docker images/build cache/volumes, stale journal logs, oversized files), and presents a ranked, sized list for the user to choose from before deleting anything. Use this whenever the user asks what's eating their disk space, why disk usage is high or "soaring", how to free up space, wants to clean up their machine, mentions df/du output, a full or nearly-full disk, or asks to prune Docker/node_modules/caches/old versions. Always run the scan and present choices before deleting anything — never clean up disk space unprompted or skip straight to deletion.
+description: Surveys disk usage on the local machine, identifies what is safe to remove (temporary folders and old Claude session scratch folders, package caches, Docker images/build cache/volumes and leftover worktree databases, old tool versions, node_modules and build output, old kernels, logs, backups, oversized files), works out what each deletion would really free and on which disk, and presents a ranked list for the user to choose from before deleting anything. Use this whenever the user asks what's eating their disk space, why disk usage is high or "soaring", how to free up space, wants to clean up their machine, mentions df/du output, a full or nearly-full disk, or asks to prune Docker/node_modules/caches/old versions/tmp. Always run the scan and present choices before deleting anything — never clean up disk space unprompted or skip straight to deletion.
 ---
 
 # Disk Cleanup
@@ -9,36 +9,51 @@ A two-phase skill: **scan and report first, delete only what the user explicitly
 
 ## Phase 1: Scan
 
-Run the bundled survey script, which gathers raw data across all the common cleanup categories in one pass:
-
 ```bash
-bash ~/.claude/skills/disk-cleanup/scripts/scan.sh
+bash ~/.claude/skills/disk-cleanup/scripts/scan.sh </dev/null
 ```
 
-(If installed elsewhere, use the actual path to `scripts/scan.sh` alongside this file.)
+All three scripts in `scripts/` are read-only:
 
-The script is read-only — it runs `df`, `du`, `docker system df`, `journalctl --disk-usage`, `find`, and process-listing commands, and prints delimited sections. It does not rank or judge anything; that's your job, because judging safety requires reasoning the script can't do (e.g. "is this the currently active version," "is a process using this path right now").
+- `scan.sh` prints the whole survey in one pass (about 15 seconds). It doesn't rank or judge; that's your job, because it takes reasoning the script can't do.
+- `freed.sh <path>...` prints what deleting each path would really free, and the total for all of them together.
+- `in-use.sh <path>...` says whether a process or container uses a path, and exits 1 if one does.
 
 ## Phase 2: Turn raw data into a ranked, judged list
 
-Walk through each section of the script output and build a candidate list, applying these safety rules as you go:
+**Size and disk**
 
-- **Cross-check against "RUNNING PROCESS PATHS" first.** Before listing anything as a candidate, check whether its path (or an ancestor directory) appears as a `pid=... exe=` or `pid=... cwd=` entry. If it does, that thing is **in use — never include it as a removable candidate**, regardless of what category it falls under. This is the rule that would have stopped a bad suggestion in practice: an actively-running binary or an actively-running dev server's `node_modules` must be excluded, not just deprioritized.
-- **Never suggest touching `/swapfile`** (or any swap file) — the scan script already excludes it from the large-files section, but don't reintroduce it from another angle.
-- **Version-manager dirs (Claude Code versions, nvm, asdf, etc.):** only the *older, inactive* entries are candidates. Determine "active" from evidence — nvm's `alias/default` + current `node --version`, asdf's `.tool-versions` references, or (for tools without an explicit pointer, like Claude Code's `versions/` dir) the highest version number *and* a check that no running process's `exe` points at an older one. Never flag the version matching what's currently running or aliased as default.
-- **node_modules:** the script already flags directories as `idle` vs `POSSIBLY IN USE`. Only list `idle` ones as candidates; surface `POSSIBLY IN USE` ones as "skip — looks active" rather than silently omitting them (the user should know why it's not in the list).
-- **Docker:** never propose a blind `docker system prune -a`. Break it into the same line items `docker system df` reports — images, build cache, volumes — as separate selectable options, so the user can keep e.g. volumes while clearing build cache. Only dangling/unused images and reclaimable build cache are safe defaults; images backing a running container (cross-reference the `docker ps -a` "Up" entries) must never be listed.
-- **Caches (`~/.npm`, `~/.cache/*`, `~/.bun`, pip cache, etc.):** these regenerate on demand, so they're low-risk, but still show them as line items with sizes rather than one giant "clear all caches" blob — some may be much bigger than others and worth calling out individually (e.g. a browser-automation cache like Playwright's Chromium download vs. a small npm index).
-- **Large individual files:** treat this section as a catch-all safety net, not a primary source — investigate anything that shows up before suggesting it, since an oversized file could be legitimate data.
-- **Journal logs:** always safe to vacuum by time (e.g. keep last 7 days); frame the reclaim command with `--vacuum-time`, not `--vacuum-size=0` or deleting the journal directory directly.
+- **Quote the `frees=` number, not `du`.** Bun and pnpm hard-link `node_modules` into their cache, so 8G of `node_modules` can free almost nothing while the cache stays. If only the combined total is large, offer the two as one item and say every project will need a reinstall. For a path the scan didn't measure, run `freed.sh`.
+- **Say which disk each item is on** (see `DISK OVERVIEW`; Docker's root and some symlinked caches may be on another disk). Rank items on the fullest disk first.
+- **Explain the big folders.** Go through `LARGEST FOLDERS PER DISK` and look into anything large that no other section covers. Mention it even if it's user data that should stay.
 
-For each surviving candidate, note: what it is, its size, one line on why it's safe (or the caveat if it's not fully risk-free), and the exact command that would reclaim it.
+**In use**
+
+- Anything under `RUNNING PROCESS PATHS`, or mounted by a container, is never a candidate, whatever its category. Run `in-use.sh` on every path before you offer it.
+- Never suggest a swap file.
+
+**By category**
+
+- **Temporary folders:** often the biggest win. Each `/tmp/claude-*/s/<id>` is one session's scratch folder. Exclude your own, and any that `in-use.sh` reports. Look inside the large ones and say what they hold. Another Claude session may be open without holding files open, so check for recent changes too.
+- **Git clones in temporary folders:** for each `UNSAVED` one, look at the diff or commits and check whether the work exists in the user's main checkout. Name the unsaved work in the report and in the option, or leave that folder out. Browser-test (`bt`) folders may hold the only cleanup script for test data.
+- **Caches:** they download again when needed, so they're low-risk. List big ones separately.
+- **Installed versions:** only older, inactive ones. A version is active if it is the default, is in a `.tool-versions` or `.nvmrc`, or a running process uses it (an open Claude session can still run an older version).
+- **Docker:** never `docker system prune -a`. Offer build cache, unused images (0 containers) and volumes separately. The build cache can share layers with images, so say "up to". Volumes hold data: one with no container can still be a project's database, so say what it is and never call it safe.
+- **Containers marked `MISSING`:** their worktree or project folder is gone. A stopped one and its volume can be offered as permanent data loss. If one is still running, only point it out and ask.
+- **Build output and virtualenvs:** can be rebuilt, but not if a server runs from it or a container serves it (`dist` often is).
+- **Git worktrees:** use `git worktree remove`, and only if clean and pushed.
+- **Kernels:** never the running one. Removing old ones goes through `apt`, and keeping one older kernel as a fallback is sensible.
+- **Logs:** use `journalctl --vacuum-time`. For a deleted file still held open, name the process that needs restarting; don't restart it yourself.
+- **Backups and archives:** user data that can't be recreated. Report the count, dates and size, and let the user raise it. Never delete by pattern without listing the files.
+- **Single large files:** a safety net. Find out what a file is before suggesting it.
+
+For each candidate, note what it is, what it frees, which disk, one line on why it's safe (or the caveat), and the exact command.
 
 ## Phase 3: Present the report, then let the user choose
 
 First, show the headline numbers from the `DISK OVERVIEW` section (used/total/percent/free) as context.
 
-Then present the candidates as prose or a table, **ranked biggest-reclaimable-first**, grouped by category. Do this as a plain report — do not execute anything yet.
+Then present the candidates as prose or a table, **ranked biggest-reclaimable-first**. Add a short "leave alone" list for things that look big but shouldn't go, with the reason. Do this as a plain report — do not execute anything yet.
 
 Then use `AskUserQuestion` with `multiSelect: true` to let the user pick which categories/items to actually clean. Put the size in each option's label or description so the choice is informed, e.g.:
 
@@ -46,19 +61,28 @@ Then use `AskUserQuestion` with `multiSelect: true` to let the user pick which c
 - "Old Claude CLI versions (2.1.218, 2.1.219) — 530M, not the active version"
 - "octo-stalker node_modules — 577M, idle (no running process)"
 
-If there are more than 4 distinct candidates (AskUserQuestion caps at 4 options per question), group closely-related small items into one option (e.g. "misc package caches — npm+pip+bun, 310M total") rather than truncating the list, and mention in your prose report what got grouped.
+If there are more than 4 distinct candidates (AskUserQuestion caps at 4 options per question), ask one question per disk, or group closely-related small items into one option (e.g. "misc package caches — npm+pip+bun, 310M total") rather than truncating the list, and mention in your prose report what got grouped.
 
 ## Phase 4: Execute only what was selected
 
 For each selected item, run the specific, targeted command for that exact item — never a broader sweep than what was chosen:
 
 - Use `/bin/rm -rf <exact-path>` (not bare `rm`) for filesystem deletions, so an interactive-confirmation shell alias doesn't silently hang the command. This does not change the safety bar — it's still one targeted path per command, confirmed by the user's selection, never a wildcard or directory the user didn't see itemized.
+- Git worktree: `git worktree remove <path>`, without `--force`.
 - Docker: `docker image prune` / `docker rmi <specific image>` / `docker builder prune -af` / `docker volume rm <specific volume>` — matching exactly the line item the user picked, not `docker system prune -a`.
 - nvm: `nvm uninstall <version>`.
 - asdf: `asdf uninstall <plugin> <version>`.
 - Journal: `journalctl --vacuum-time=<N>d`.
 
-Re-verify immediately before deleting anything long-lived between the scan and the delete (e.g. re-check `pgrep`/`lsof` for a node_modules directory) in case something started using it in the meantime.
+A question the user left unanswered means delete nothing from it.
+
+Check again right before each delete, because something may have started using the path since the scan:
+
+```bash
+in-use.sh <path> && /bin/rm -rf -- <path>
+```
+
+Don't write your own check with `pgrep -f` or `/proc/*/cmdline`: it matches the shell running the check and wrongly reports the path as in use.
 
 ## Phase 5: Report results
 
